@@ -530,6 +530,175 @@ $("scrape-once").addEventListener("click", async () => {
   }
 });
 
+/* ----------------------------- observation window ----------------------------- */
+
+function fmtTime(iso) {
+  return String(iso || "").replace("T", " ").replace(/\..*$/, "");
+}
+
+function renderObservationStatus(payload) {
+  const active = payload && payload.active;
+  const dot = $("obs-state").querySelector(".dot");
+  if (active) {
+    dot.className = "dot dot-run";
+    $("obs-state-text").textContent =
+      `active（观察中 · 第 ${active.id} 段 · 已换名单 ${active.roster_swaps} 次）`;
+    $("obs-start").disabled = true;
+    $("obs-end").disabled = false;
+    $("obs-active-meta").hidden = false;
+    $("obs-active-meta").innerHTML =
+      `本段 #${active.id} 开始于 <strong>${escapeHtml(fmtTime(active.started_at))}</strong>` +
+      `（gen ${active.start_generation}），当前 gen ${active.current_generation}；` +
+      `重复开始已保留原起点${active.repeat_starts ? `（重复点击 ${active.repeat_starts} 次）` : ""}。<br>` +
+      `起点名单：${
+        active.start_roster.length
+          ? active.start_roster.map((r) => `${escapeHtml(r.path)} #${r.seq}`).join("、")
+          : "（空名单，所有流量计入未监看）"
+      }`;
+  } else {
+    dot.className = "dot dot-muted";
+    $("obs-state-text").textContent = "idle（未开始）";
+    $("obs-start").disabled = false;
+    $("obs-end").disabled = true;
+    $("obs-active-meta").hidden = true;
+  }
+  renderObservationResult(payload && payload.last_result);
+}
+
+function renderObservationResult(result) {
+  const head = $("obs-result-head");
+  const body = $("obs-result-body");
+  if (!result) {
+    head.innerHTML =
+      "尚未结束过观察区间。开始一段观察后点「结束观察并出结果」，最近一次结果会<strong>冻结保留</strong>在本页，" +
+      "之后的上报与换名单都不会改写它。";
+    body.innerHTML = "";
+    return;
+  }
+  const swapText = result.roster_swaps
+    ? `区间内换名单 ${result.roster_swaps} 次（gen ${result.roster_swap_generations.join(" → ")}）`
+    : "区间内未换名单";
+  head.innerHTML =
+    `<strong>最近一次观察结果 #${result.id}（已冻结，不会被后续上报 / 换名单改写）</strong><br>` +
+    `区间：${escapeHtml(fmtTime(result.started_at))} ～ ${escapeHtml(fmtTime(result.ended_at))}` +
+    `（gen ${result.start_generation} → gen ${result.end_generation}）；${swapText}` +
+    (result.repeat_starts ? `；重复开始 ${result.repeat_starts} 次，均保留原起点` : "") +
+    (result.reconciles ? "" : '；<span style="color:var(--danger)">对账不平，请检查</span>');
+
+  const routeRows = result.routes.length
+    ? result.routes
+        .map((r) => {
+          const cover = r.full_window
+            ? '<span class="tag-continue">全程在名单内</span>'
+            : '<span class="tag-new">仅部分时段在名单内</span>';
+          const segText = r.segments
+            .map((s) => `#${s.seq} +${s.requests}/+${s["5xx"]}`)
+            .join("，");
+          return `<tr>
+            <td class="route-cell" title="${escapeAttr(r.path)}">${escapeHtml(r.path)}</td>
+            <td>${cover}</td>
+            <td class="num">${fmtInt(r.requests)}</td>
+            <td class="num">${fmtInt(r["5xx"])}</td>
+            <td class="hint seg-cell">${escapeHtml(segText)}</td>
+          </tr>`;
+        })
+        .join("")
+    : '<tr><td colspan="5" class="empty">区间内没有任何路径曾在名单内</td></tr>';
+
+  body.innerHTML = `
+    <div class="obs-total-grid">
+      <div class="stat-card">
+        <div class="stat-label">全站请求数（区间内）</div>
+        <div class="stat-value">${fmtInt(result.site.requests)}</div>
+      </div>
+      <div class="stat-card stat-warn">
+        <div class="stat-label">全站 5xx 数（区间内）</div>
+        <div class="stat-value">${fmtInt(result.site["5xx"])}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">未监看流量 <code>__other__</code> 请求</div>
+        <div class="stat-value">${fmtInt(result.other.requests)}</div>
+      </div>
+      <div class="stat-card stat-warn">
+        <div class="stat-label">未监看 5xx</div>
+        <div class="stat-value">${fmtInt(result.other["5xx"])}</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="obs-routes-table">
+        <thead>
+          <tr><th>受监看路径（含零请求）</th><th>名单覆盖</th><th>请求数</th><th>5xx</th><th>名单内各段计数（route_seq 增量）</th></tr>
+        </thead>
+        <tbody>${routeRows}</tbody>
+      </table>
+    </div>
+    <p class="footnote">
+      路径移出再加回时，上表请求数为其<strong>各段在名单内计数之和</strong>，移出空档中的请求仍计入
+      <code>__other__</code>；区间内曾在名单内、但没有请求的路径也会列出（计数为 0）。
+    </p>`;
+}
+
+async function refreshObservation() {
+  try {
+    const { data } = await api("/api/observation/status");
+    if (data && data.ok) renderObservationStatus(data);
+  } catch (_) { /* polling retry */ }
+}
+
+$("obs-start").addEventListener("click", async () => {
+  const btn = $("obs-start");
+  btn.disabled = true;
+  try {
+    const { status, data } = await api("/api/observation/start", { method: "POST" });
+    if (status === 200 && data.ok) {
+      const repeated = data.active && data.active.repeat_starts > 0;
+      showFeedback(
+        $("obs-feedback"),
+        "info",
+        repeated
+          ? `已有进行中的观察区间（#${data.active.id}），重复开始被忽略，保留原起点。`
+          : `观察区间 #${data.active.id} 已开始，基线已记录；期间可正常上报、换名单、抓取 /metrics。`
+      );
+      setTimeout(hideFeedback, 4000, $("obs-feedback"));
+      toast(repeated ? "观察已在进行，起点不变" : "观察已开始");
+      refreshObservation();
+    } else {
+      showFeedback($("obs-feedback"), "err", data.error || `开始失败 (HTTP ${status})`);
+    }
+  } catch (err) {
+    showFeedback($("obs-feedback"), "err", `请求失败：${err}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("obs-end").addEventListener("click", async () => {
+  const btn = $("obs-end");
+  btn.disabled = true;
+  try {
+    const { status, data } = await api("/api/observation/end", { method: "POST" });
+    if (status === 200 && data.ok) {
+      renderObservationStatus(data);
+      const r = data.last_result;
+      showFeedback(
+        $("obs-feedback"),
+        "ok",
+        `观察 #${r.id} 已结束并冻结：全站 ${r.site.requests} 请求 / ${r.site["5xx"]} 5xx；` +
+          `受监看路径 ${r.routes.length} 条；未监看 ${r.other.requests} 请求 / ${r.other["5xx"]} 5xx。` +
+          (r.reconciles ? " 对账一致（受监看 + 未监看 = 全站）。" : " 对账不平！")
+      );
+      toast("观察已结束，结果已冻结");
+    } else {
+      showFeedback($("obs-feedback"), "err", data.error || `结束失败 (HTTP ${status})`);
+      refreshObservation();
+    }
+  } catch (err) {
+    showFeedback($("obs-feedback"), "err", `请求失败：${err}`);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 /* ----------------------------- boot & polling ----------------------------- */
 
 $("report-json").value = JSON.stringify(
@@ -547,5 +716,7 @@ $("report-json").value = JSON.stringify(
 renderDraft();
 refreshState();
 refreshScrapeStatus();
+refreshObservation();
 setInterval(refreshState, 2000);
 setInterval(refreshScrapeStatus, 2000);
+setInterval(refreshObservation, 2000);

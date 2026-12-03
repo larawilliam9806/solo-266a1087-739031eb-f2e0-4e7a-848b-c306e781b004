@@ -113,6 +113,34 @@
         </p>
       </section>
 
+      <!-- 观察区间（交班排障时段） -->
+      <section class="card" id="observation-card">
+        <div class="card-head">
+          <h2>③ 观察区间（交班排障）</h2>
+          <span class="scrape-state" id="obs-state"><span class="dot dot-muted"></span><span id="obs-state-text">idle（未开始）</span></span>
+        </div>
+        <p class="hint">
+          在本页开始和结束观察，<strong>一次只开一段</strong>；进行中重复点「开始」不会重置起点（保留原基线）。
+          每批事件以实际入账时点为准，<strong>整批计入区间内或区间外</strong>，不会被区间边界拆开。
+          观察期间上报、换名单、访问 <code>/metrics</code> 均照常。
+        </p>
+
+        <div class="scrape-controls">
+          <button class="btn btn-primary" id="obs-start">开始观察</button>
+          <button class="btn btn-warn" id="obs-end" disabled>结束观察并出结果</button>
+        </div>
+        <div id="obs-active-meta" class="scrape-meta" hidden></div>
+        <div id="obs-feedback" class="feedback" hidden></div>
+
+        <div id="obs-result-view">
+          <div class="obs-result-head" id="obs-result-head">
+            尚未结束过观察区间。开始一段观察后点「结束观察并出结果」，最近一次结果会<strong>冻结保留</strong>在本页，
+            之后的上报与换名单都不会改写它。
+          </div>
+          <div id="obs-result-body"></div>
+        </div>
+      </section>
+
     </div>
 
     <div class="col-side">
@@ -120,7 +148,7 @@
       <!-- 真实抓取 -->
       <section class="card" id="scrape-card">
         <div class="card-head">
-          <h2>③ 真实 /metrics 抓取</h2>
+          <h2>④ 真实 /metrics 抓取</h2>
           <span class="scrape-state" id="scrape-state"><span class="dot dot-muted"></span><span id="scrape-state-text">idle</span></span>
         </div>
         <p class="hint">后端对本服务的 <code>/metrics</code> 发起真实 HTTP GET；同一份抓取里的名单与计数来自服务端同一快照时点。抓取期间仍可上报、换名单。</p>

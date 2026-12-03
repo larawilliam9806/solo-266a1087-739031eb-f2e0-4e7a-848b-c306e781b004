@@ -561,6 +561,99 @@ def main() -> int:
     # Leave the scraper paused and report.
     cli.post("/api/scrape/pause")
 
+    # ------------------------------------------------------------------ #
+    print("\n[13] observation window: start/end, roster churn, frozen result")
+    OP, OQ, OR, OX = (f"{prefix}/obs-{n}" for n in ("p", "q", "r", "x"))
+
+    # Ending with no open window is a 409, state stays idle.
+    status, obs_idle, _, _ = cli.get("/api/observation/status")
+    check("observation status reachable", status == 200 and obs_idle.get("ok"), str(obs_idle)[:160])
+    status, data, _, _ = cli.post("/api/observation/end")
+    check("end with no window -> 409", status == 409 and not data.get("ok"), f"status={status}")
+
+    # Open a window on roster [OP, OQ]; a repeated start keeps the same start.
+    cli.post("/api/roster", {"paths": [OP, OQ]})
+    status, data, _, _ = cli.post("/api/observation/start")
+    check("observation start 200 active",
+          status == 200 and data.get("observation_state") == "active" and data["active"],
+          str(data)[:160])
+    obs_id = data["active"]["id"]
+    obs_start_gen = data["active"]["start_generation"]
+    first_started_at = data["active"]["started_at"]
+    status, data, _, _ = cli.post("/api/observation/start")
+    check("repeat start preserves original baseline",
+          data["active"]["id"] == obs_id
+          and data["active"]["started_at"] == first_started_at
+          and data["active"]["repeat_starts"] == 1, str(data["active"]))
+
+    # Traffic on both watched paths plus one unwatched path.
+    cli.post("/api/report", {"events": [
+        {"path": OP, "status": 200}, {"path": OP, "status": 500},
+        {"path": OQ, "status": 200}, {"path": OX, "status": 503},
+    ]})
+    # Remove OQ (OP, OR added): OQ gap traffic -> other; OR never gets a request.
+    cli.post("/api/roster", {"paths": [OP, OR]})
+    cli.post("/api/report", {"events": [{"path": OQ, "status": 502}]})
+    # Re-add OQ with a fresh sequence; its in-roster segments must be summed.
+    cli.post("/api/roster", {"paths": [OP, OQ]})
+    cli.post("/api/report", {"events": [{"path": OQ, "status": 200}]})
+
+    status, data, _, _ = cli.post("/api/observation/end")
+    check("observation end 200 finished",
+          status == 200 and data.get("observation_state") == "finished", str(data)[:160])
+    ob = data["last_result"]
+    check("observation id and two swaps recorded",
+          ob["id"] == obs_id and ob["roster_swaps"] == 2
+          and len(ob["roster_swap_generations"]) == 2, str(ob)[:200])
+    check("observation site deltas 6/3",
+          (ob["site"]["requests"], ob["site"]["5xx"]) == (6, 3), str(ob["site"]))
+    check("observation other holds gap + unwatched: 2/2",
+          (ob["other"]["requests"], ob["other"]["5xx"]) == (2, 2), str(ob["other"]))
+    obs_routes = {r["path"]: r for r in ob["routes"]}
+    check("all watched paths listed incl. zero-request OR",
+          set(obs_routes) == {OP, OQ, OR}, str(sorted(obs_routes)))
+    check("OP full-window 2/1",
+          (obs_routes[OP]["requests"], obs_routes[OP]["5xx"],
+           obs_routes[OP]["full_window"]) == (2, 1, True), str(obs_routes[OP]))
+    check("OQ segments summed 2/0, partial, two segments",
+          (obs_routes[OQ]["requests"], obs_routes[OQ]["5xx"],
+           obs_routes[OQ]["full_window"]) == (2, 0, False)
+          and len(obs_routes[OQ]["segments"]) == 2, str(obs_routes[OQ]))
+    check("OR zero requests still listed, partial",
+          (obs_routes[OR]["requests"], obs_routes[OR]["5xx"],
+           obs_routes[OR]["full_window"]) == (0, 0, False), str(obs_routes[OR]))
+    check("observation reconciles watched + other == site", ob["reconciles"] is True)
+
+    # The finished result is frozen against later reports and roster swaps.
+    cli.post("/api/report", {"events": [{"path": OP, "status": 500}] * 4})
+    cli.post("/api/roster", {"paths": [OP, OQ, OR]})
+    status, st_obs, _, _ = cli.get("/api/observation/status")
+    check("idle after end, last result retained",
+          st_obs["observation_state"] == "idle"
+          and st_obs["last_result"]["id"] == obs_id, str(st_obs)[:160])
+    frozen = st_obs["last_result"]
+    check("frozen result not rewritten by later writes",
+          (frozen["site"]["requests"], frozen["site"]["5xx"]) == (6, 3)
+          and (frozen["other"]["requests"], frozen["other"]["5xx"]) == (2, 2)
+          and len(frozen["routes"]) == 3, str(frozen)[:200])
+
+    # A second window computes fresh, independent deltas (baseline model).
+    status, data, _, _ = cli.post("/api/observation/start")
+    obs2 = data["active"]["id"]
+    check("second window gets a new id", obs2 > obs_id, f"{obs2} vs {obs_id}")
+    cli.post("/api/report", {"events": [
+        {"path": OP, "status": 200}, {"path": OP, "status": 200},
+        {"path": OQ, "status": 500},
+    ]})
+    status, data, _, _ = cli.post("/api/observation/end")
+    ob2 = data["last_result"]
+    check("second window deltas independent: 3/1, other 0/0",
+          (ob2["site"]["requests"], ob2["site"]["5xx"]) == (3, 1)
+          and (ob2["other"]["requests"], ob2["other"]["5xx"]) == (0, 0), str(ob2)[:200])
+    check("second window reconciles", ob2["reconciles"] is True)
+    status, data, _, _ = cli.post("/api/observation/end")
+    check("double end -> 409", status == 409, f"status={status}")
+
     print("\n" + "=" * 64)
     print(f"selfcheck result: {PASS_COUNT} passed, {len(FAILURES)} failed "
           f"(parser={HAVE_PARSER})")

@@ -32,6 +32,19 @@
    是后端用 `urllib` 对本服务 `/metrics` 的**真实 HTTP GET**，并只解析这一份响应体，
    不与第二次 API 读拼接。抓取循环运行期间上报、换名单均正常；每份抓取各自是一个
    一致快照。后台抓取可**发起 / 暂停 / 继续**，也可“立即抓取一次”。
+7. **观察区间（交班排障时段）**：值班员在网页上**开始 / 结束**一段观察，任意时刻
+   **最多只有一段**进行中；进行中重复点“开始”是幂等的，**保留原起点**（响应里
+   `repeat_starts` 会计数）。实现上开始时在同一把锁内快照全部计数器作为基线，
+   结束时用当前计数减去基线——由于每批事件在一次加锁内按同一份名单整批入账，
+   批次不可能被区间边界拆开，**整批计入区间内或区间外**。结束结果包含：
+   - 全站请求数 / 5xx、未监看流量 `__other__` 的请求数 / 5xx；
+   - **区间内曾在名单内的全部路径**（即使零请求也列出），每条标注
+     `full_window`（全程在名单内 / 仅部分时段在名单内）；
+   - 路径移出再加回时，按路径**合计各段在名单内的序列增量**，移出空档中的请求
+     仍归 `__other__`；每条路径附 `segments` 明细（按 `route_seq` 分段的增量）；
+   - `reconciles`：受监看合计 + 未监看 == 全站的对账标记。
+   观察期间上报、换名单、`/metrics` 抓取全部照常。最近一次结束的结果**冻结保留**，
+   之后的任何上报或换名单都不会改写它（`GET /api/observation/status` 随时可取）。
 
 ## 2. 目录结构
 
@@ -44,7 +57,7 @@
 ├── templates/index.html
 ├── static/style.css    # 仪表盘样式（无外部 CDN 依赖）
 ├── static/app.js       # 仪表盘交互（原生 JS）
-├── tests/selfcheck.py  # 90 项断言的端到端自测（真实 HTTP，标准库为主）
+├── tests/selfcheck.py  # 109 项断言的端到端自测（真实 HTTP，标准库为主）
 ├── requirements.txt    # Flask / prometheus-client（抓取解析用）/ gunicorn
 ├── Dockerfile
 ├── docker-compose.yml
@@ -89,6 +102,9 @@ PORT=8000 python3 app.py          # Flask 开发服务器，threaded=True
 | GET | `/api/state` | 完整状态：全站、`__other__`、当前名单（含 seq/计数）、全部历史序列、批次/事件数 |
 | POST | `/api/report` | 批量上报。body：`{"events":[{"path":"/a","status":200}, ...]}`，也接受裸数组或单对象；单批最多 10000 笔 |
 | POST | `/api/roster` | 整份换名单。body：`{"paths":["/a","/b"]}` 或裸数组；最多 20 条，重复/非法整份 400 拒绝 |
+| GET | `/api/observation/status` | 观察区间状态：进行中窗口（起点、起点名单、已换名单次数、重复开始次数）+ 最近一次已冻结的结束结果 |
+| POST | `/api/observation/start` | 开始观察（一次只开一段）；进行中再调为幂等，保留原起点并累加 `repeat_starts` |
+| POST | `/api/observation/end` | 结束观察并返回冻结结果（全站 / 各受监看路径 / 未监看的请求数与 5xx）；无进行中窗口时返回 409 |
 | GET | `/api/scrape/status` | 抓取状态（idle/running/paused）、间隔、最新快照、最近 30 份摘要 |
 | POST | `/api/scrape/start` | 发起后台循环抓取，可带 `{"interval": 0.5}`（0.2–300 秒）；paused 时调用即继续 |
 | POST | `/api/scrape/pause` | 暂停后台抓取（最近一份快照保留） |
@@ -131,6 +147,12 @@ PY
 curl -sS -X POST http://localhost:8000/api/scrape/start -H 'Content-Type: application/json' -d '{"interval":1}'
 curl -sS -X POST http://localhost:8000/api/scrape/pause
 curl -sS -X POST http://localhost:8000/api/scrape/once
+
+# 5) 交班观察区间：开始 -> （期间照常上报 / 换名单）-> 结束取冻结结果
+curl -sS -X POST http://localhost:8000/api/observation/start
+#   ... 排障时段内可任意 POST /api/report、POST /api/roster、GET /metrics ...
+curl -sS -X POST http://localhost:8000/api/observation/end   # 结果同时冻结保留
+curl -sS http://localhost:8000/api/observation/status        # 之后随时取回，不被改写
 ```
 
 ## 6. Prometheus 指标与告警
@@ -181,7 +203,10 @@ sum(rate(gateway_site_5xx_total[5m]))
 清空与重新加入的 seq 区分、21 条超限与重复/非法整份拒绝、非法批次原子性、
 `/metrics` 文本与标签、快照响应头与正文代次一致、`scrape/once`、后台 start/pause
 （暂停后不再产生新抓取）、4 秒三线程并发（上报 + 换名单 + 高频抓 `/metrics`）
-下零 API 错误且每份文档头/正文代次一致。
+下零 API 错误且每份文档头/正文代次一致，以及**观察区间**（第 13 节，19 项断言）：
+无窗口结束 409、重复开始保留原基线、区间内换名单/移出再加回的分段合计、
+空档流量归 `__other__`、零请求路径仍列出、全程/部分覆盖标注、
+受监看 + 未监看 == 全站的对账、结束结果对后续写入冻结、第二段窗口独立计数。
 
 本次交付前在本沙箱实测：
 
@@ -189,12 +214,14 @@ sum(rate(gateway_site_5xx_total[5m]))
 | --- | --- | --- |
 | Python 语法 | `python3 -m py_compile app.py store.py metrics_render.py scrape.py tests/selfcheck.py` | 通过 |
 | 依赖干净安装（等同 Dockerfile 的 `pip install -r requirements.txt`） | 全新 target 目录安装锁定版本 | Flask 3.1.3 / prometheus-client 0.26.0 / gunicorn 23.0.0 安装成功 |
-| 端到端 90 项断言（Flask 开发服务器，`python app.py`） | `python3 tests/selfcheck.py` | **90 passed, 0 failed，ALL CHECKS PASSED**（含 prometheus 解析器校验） |
-| 端到端 90 项断言（Dockerfile 等价生产命令：gunicorn 23.0.0 `--workers 1 --worker-class gthread --threads 8`） | 同脚本打 `http://127.0.0.1:8001` | **90 passed, 0 failed**（验证嵌套自抓取在 gthread 下无死锁） |
-| 前端交互（jsdom 24 真实加载 `index.html` + `app.js`，桥接 fetch 打活服务） | `node /tmp/jscheck/dom_smoke.mjs` | **13/13 通过，0 页面脚本错误**：启动渲染、草稿添加、示例填充、抓取按钮渲染原始文本、暂停、21 条计数变红 |
-| 前端语法 | `node --check static/app.js` | 通过；JS 引用的 38 个元素 ID 与 HTML 全部对得上 |
+| 端到端 109 项断言（Flask 开发服务器，`python app.py`） | `python3 tests/selfcheck.py` | **109 passed, 0 failed，ALL CHECKS PASSED**（含 prometheus 解析器校验） |
+| 端到端 109 项断言（Dockerfile 等价生产命令：gunicorn 23.0.0 `--workers 1 --worker-class gthread --threads 8`） | 同脚本打 `http://127.0.0.1:8001` | **109 passed, 0 failed**（验证嵌套自抓取在 gthread 下无死锁） |
+| 观察区间专项 37 项（起止、幂等重复开始、移出再加回分段合计、零请求列出、冻结、空名单、双结束 409） | 独立脚本对活服务发 HTTP | **37 passed, 0 failed**（Flask 与 gunicorn 各跑一遍） |
+| 观察起止 × 上报 × 换名单 × `/metrics` 四线程 8 秒交错压测 | 独立并发脚本，每个结束窗口强制对账 | Flask：12 窗口 / 5767 份快照；gunicorn：13 窗口 / 6517 份快照；**零 API 错误、零对账失败、冻结结果保持** |
+| 前端交互（jsdom 24 真实加载 `index.html` + `app.js`，桥接 fetch 打活服务） | `node /tmp/jscheck/dom_obs.mjs` | **26/26 通过，0 页面脚本错误**：观察按钮启用/禁用、开始状态、结束结果渲染、覆盖标注、冻结保持 |
+| 前端语法与元素 ID | `node --check static/app.js`；JS 引用的 46 个元素 ID 与 HTML 全部对得上 | 通过 |
 | Compose YAML | PyYAML 解析 `docker-compose.yml` | 合法，服务/端口/健康检查结构正确 |
-| 服务日志 | 自测期间扫描 gunicorn / Flask 日志 | 无 traceback、无 500（预期的 400 拒绝均为测试断言） |
+| 服务日志 | 自测期间扫描 gunicorn / Flask 日志 | 无 traceback、无 500（预期的 400/409 拒绝均为测试断言） |
 
 复现：
 
@@ -213,7 +240,8 @@ python3 tests/selfcheck.py --base-url http://127.0.0.1:8000
   需在有 Docker 的环境（或评审环境）中执行；应用本身已用与镜像内相同的
   Python 3.11、锁定依赖和 gunicorn 启动参数实测通过。
 - 状态为**进程内存态**：容器重启 / 多 worker 会丢失或分裂账本（已用单 worker
-  规避）。任务未要求持久化；如需跨重启保留，可后续加 SQLite/Redis 快照。
+  规避）。观察区间的进行中基线与最近一次冻结结果同样在内存中，重启后清空。
+  任务未要求持久化；如需跨重启保留，可后续加 SQLite/Redis 快照。
 - 无鉴权与 TLS：定位为内网网关排障小工具，compose 直接暴露 8000 端口；
   生产使用应放到反向代理 / 内网或加认证。
 - 明细导出只含**当前名单（≤20）+ `__other__`**；历史序列（含已移出路径的旧 seq）

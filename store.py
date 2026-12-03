@@ -45,6 +45,10 @@ class BatchError(ValueError):
     """Batch submission rejected; state must remain unchanged."""
 
 
+class ObservationError(ValueError):
+    """Observation-window control call is invalid for the current state."""
+
+
 def is_5xx(status: int) -> bool:
     return 500 <= status <= 599
 
@@ -121,6 +125,15 @@ class MetricsStore:
         self._series: dict[int, Series] = {}       # seq -> full history
         self._active_by_path: dict[str, Series] = {}
         self._roster: list[tuple[str, int]] = []   # ordered (path, seq)
+
+        # Observation window state.  A window is a *baseline + delta*
+        # construction: start() snapshots every counter under the lock and
+        # end() subtracts the same counters.  Because every batch books under
+        # one lock acquisition against one roster, a batch can never straddle
+        # the boundary -- it is either wholly inside the window or wholly out.
+        self._observation: dict[str, Any] | None = None
+        self._observation_counter = 0
+        self._last_observation: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ #
     # Validation (pure, no mutation)
@@ -298,7 +311,213 @@ class MetricsStore:
 
             self._roster = new_roster
             self._generation = new_generation
+            if self._observation is not None:
+                # Roster swaps proceed normally during an observation; the
+                # window report uses this trail to mark partial coverage.
+                self._observation["roster_swaps"].append(new_generation)
             return self._state_locked()
+
+    # ------------------------------------------------------------------ #
+    # Observation window (start / end; baseline-minus-delta bookkeeping)
+    # ------------------------------------------------------------------ #
+
+    def start_observation(self) -> dict[str, Any]:
+        """Open an observation window.
+
+        Repeated calls while a window is open are idempotent: the original
+        start point (baseline) is preserved.
+        """
+        with self._lock:
+            now = datetime.now(timezone.utc).isoformat()
+            if self._observation is not None:
+                # Keep the original baseline; only confirm it is still open.
+                self._observation["repeat_starts"] += 1
+                return self.observation_status_locked()
+            self._observation_counter += 1
+            self._observation = {
+                "id": self._observation_counter,
+                "started_at": now,
+                "start_generation": self._generation,
+                "baseline_site_requests": self._site_requests,
+                "baseline_site_5xx": self._site_5xx,
+                "baseline_other_requests": self._other_requests,
+                "baseline_other_5xx": self._other_5xx,
+                # seq -> counters at the start instant
+                "baseline_series": {
+                    seq: (series.requests, series.five_xx)
+                    for seq, series in self._series.items()
+                },
+                # roster at the start, in display order
+                "start_roster": list(self._roster),
+                "roster_swaps": [],
+                "repeat_starts": 0,
+            }
+            return self.observation_status_locked()
+
+    def end_observation(self) -> dict[str, Any]:
+        """Close the open window and freeze the result.
+
+        The returned document lists the site totals, every route that was
+        watched at any moment during the window (even with zero requests) and
+        the unwatched ``__other__`` traffic.  The result is stored and never
+        mutated by later reports or roster swaps.
+        """
+        with self._lock:
+            if self._observation is None:
+                raise ObservationError("当前没有进行中的观察区间，无法结束")
+            obs = self._observation
+            ended_at = datetime.now(timezone.utc).isoformat()
+
+            site_requests = self._site_requests - obs["baseline_site_requests"]
+            site_5xx = self._site_5xx - obs["baseline_site_5xx"]
+            other_requests = (
+                self._other_requests - obs["baseline_other_requests"]
+            )
+            other_5xx = self._other_5xx - obs["baseline_other_5xx"]
+
+            start_roster = obs["start_roster"]
+            start_paths = {path for path, _seq in start_roster}
+            swaps = obs["roster_swaps"]
+
+            # Every series that was active when the window opened OR was born
+            # while it was open = every path that was watched at some point.
+            candidate_seqs = [seq for _path, seq in start_roster]
+            for series in self._series.values():
+                if (
+                    series.born_generation > obs["start_generation"]
+                    and series.seq not in candidate_seqs
+                ):
+                    candidate_seqs.append(series.seq)
+
+            baseline_series = obs["baseline_series"]
+            # Merge per-series segments back into per-path totals: a path
+            # removed and re-added gets a fresh series, and its in-roster
+            # segments are summed while its out-of-roster gap stays in other.
+            per_path: dict[str, dict[str, Any]] = {}
+            for seq in candidate_seqs:
+                series = self._series[seq]
+                base_req, base_5 = baseline_series.get(seq, (0, 0))
+                seg_requests = series.requests - base_req
+                seg_5xx = series.five_xx - base_5
+                entry = per_path.get(series.path)
+                if entry is None:
+                    entry = {
+                        "path": series.path,
+                        "requests": 0,
+                        "5xx": 0,
+                        "segments": [],
+                    }
+                    per_path[series.path] = entry
+                entry["requests"] += seg_requests
+                entry["5xx"] += seg_5xx
+                entry["segments"].append(
+                    {
+                        "seq": seq,
+                        "born_generation": series.born_generation,
+                        "closed_generation": series.closed_generation,
+                        "requests": seg_requests,
+                        "5xx": seg_5xx,
+                    }
+                )
+
+            def path_order_key(path: str) -> tuple[int, int, str]:
+                for index, (roster_path, _seq) in enumerate(start_roster):
+                    if roster_path == path:
+                        return (0, index, path)
+                return (1, 0, path)
+
+            routes: list[dict[str, Any]] = []
+            watched_requests = 0
+            watched_5xx = 0
+            for path in sorted(per_path, key=path_order_key):
+                entry = per_path[path]
+                # "全程在名单内": on the roster at the start instant, backed
+                # by exactly one series (never removed -> no second segment),
+                # and that series is still active at the end instant.  A path
+                # added mid-window, removed without re-add, or re-added after
+                # removal only covered part of the window.
+                only_seq = (
+                    entry["segments"][0]["seq"]
+                    if len(entry["segments"]) == 1
+                    else None
+                )
+                full_window = (
+                    path in start_paths
+                    and only_seq is not None
+                    and self._series[only_seq].active
+                )
+                entry["full_window"] = full_window
+                entry["coverage"] = (
+                    "全程在名单内" if full_window else "仅部分时段在名单内"
+                )
+                watched_requests += entry["requests"]
+                watched_5xx += entry["5xx"]
+                routes.append(entry)
+
+            reconciles = (
+                watched_requests + other_requests == site_requests
+                and watched_5xx + other_5xx == site_5xx
+            )
+
+            result = {
+                "id": obs["id"],
+                "state": "finished",
+                "started_at": obs["started_at"],
+                "ended_at": ended_at,
+                "start_generation": obs["start_generation"],
+                "end_generation": self._generation,
+                "roster_swaps": len(swaps),
+                "roster_swap_generations": list(swaps),
+                "repeat_starts": obs["repeat_starts"],
+                "site": {
+                    "requests": site_requests,
+                    "5xx": site_5xx,
+                },
+                "routes": routes,
+                "other": {
+                    "path": OTHER_ROUTE,
+                    "seq": OTHER_SEQ,
+                    "requests": other_requests,
+                    "5xx": other_5xx,
+                },
+                "reconciles": reconciles,
+            }
+            self._last_observation = result
+            self._observation = None
+            return {
+                "ok": True,
+                "observation_state": "finished",
+                "active": None,
+                "last_result": result,
+            }
+
+    def observation_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self.observation_status_locked()
+
+    def observation_status_locked(self) -> dict[str, Any]:
+        active = None
+        if self._observation is not None:
+            active = {
+                "id": self._observation["id"],
+                "state": "active",
+                "started_at": self._observation["started_at"],
+                "start_generation": self._observation["start_generation"],
+                "current_generation": self._generation,
+                "roster_swaps": len(self._observation["roster_swaps"]),
+                "repeat_starts": self._observation["repeat_starts"],
+                "start_roster": [
+                    {"path": path, "seq": seq}
+                    for path, seq in self._observation["start_roster"]
+                ],
+            }
+        state_text = "active" if active is not None else "idle"
+        return {
+            "ok": True,
+            "observation_state": state_text,
+            "active": active,
+            "last_result": self._last_observation,
+        }
 
     # ------------------------------------------------------------------ #
     # Reads

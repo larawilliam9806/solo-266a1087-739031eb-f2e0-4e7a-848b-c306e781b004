@@ -15,7 +15,7 @@ from flask import Flask, jsonify, render_template, request, Response
 
 from metrics_render import METRICS_CONTENT_TYPE, render_metrics
 from scrape import ScrapeManager
-from store import BatchError, MetricsStore, RosterError
+from store import BatchError, MetricsStore, ObservationError, RosterError
 
 
 def create_app() -> Flask:
@@ -117,6 +117,40 @@ def create_app() -> Flask:
                 }
             ), 400
         return jsonify({"ok": True, **state})
+
+    # ------------------------------------------------------------------ #
+    # Observation window (handover troubleshooting interval)
+    # ------------------------------------------------------------------ #
+
+    @app.get("/api/observation/status")
+    def api_observation_status():
+        """Active window info plus the frozen result of the last finished one."""
+        return jsonify(store.observation_status())
+
+    @app.post("/api/observation/start")
+    def api_observation_start():
+        """Open the single observation window.
+
+        Calling this while a window is already open is idempotent: the
+        original start point and its baseline are kept.
+        """
+        return jsonify(store.start_observation())
+
+    @app.post("/api/observation/end")
+    def api_observation_end():
+        """Close the open window; the result is frozen and returned."""
+        try:
+            result = store.end_observation()
+        except ObservationError as exc:
+            # 409 Conflict: the requested transition is invalid in this state.
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "observation": store.observation_status(),
+                }
+            ), 409
+        return jsonify(result)
 
     # ------------------------------------------------------------------ #
     # Real scrape control
