@@ -1,0 +1,26 @@
+services:
+  gateway-metrics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gateway-route-metrics:latest
+    container_name: gateway-route-metrics
+    ports:
+      - "8000:8000"
+    environment:
+      # The in-container scraper fetches the app over loopback.
+      PORT: "8000"
+      SCRAPE_BASE_URL: "http://127.0.0.1:8000"
+      SCRAPE_INTERVAL: "2"
+    restart: unless-stopped
+    # The image defines a HEALTHCHECK; keep a compose-level one explicit too.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 10

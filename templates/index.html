@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>网关路由指标台 · Flask / Prometheus</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div>
+      <h1>网关路由指标台</h1>
+      <p class="subtitle">全站请求数 / 5xx 用于告警；路由明细名单（≤ 20 条）仅排障时维护。Flask 输出 Prometheus 文本指标。</p>
+    </div>
+    <div class="health" id="health-badge">
+      <span class="dot dot-muted"></span><span id="health-text">连接中…</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- 全站概览 -->
+  <section class="stat-grid" aria-label="全站指标">
+    <div class="stat-card">
+      <div class="stat-label">全站请求总数 <code>gateway_site_requests_total</code></div>
+      <div class="stat-value" id="stat-site-req">–</div>
+    </div>
+    <div class="stat-card stat-warn">
+      <div class="stat-label">全站 5xx 总数 <code>gateway_site_5xx_total</code></div>
+      <div class="stat-value" id="stat-site-5xx">–</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">5xx 占比（累计）</div>
+      <div class="stat-value" id="stat-5xx-rate">–</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">当前名单 / 代次</div>
+      <div class="stat-value"><span id="stat-roster-size">–</span><span class="stat-unit">/ 20 条</span>
+        <span class="gen-badge" id="stat-gen">gen 0</span></div>
+    </div>
+  </section>
+
+  <div class="layout-grid">
+    <div class="col-main">
+
+      <!-- 批量上报 -->
+      <section class="card" id="report-card">
+        <div class="card-head">
+          <h2>① 批量上报路径与状态码</h2>
+          <span class="hint">每批按提交时同一份名单入账；整批校验，非法请求不会部分入账</span>
+        </div>
+
+        <div class="builder">
+          <div class="builder-row">
+            <input id="build-path" type="text" placeholder='路径，如 /api/orders' autocomplete="off">
+            <input id="build-status" type="number" min="100" max="599" placeholder="状态码，如 200" class="input-status">
+            <button class="btn btn-secondary" id="build-add">添加一笔</button>
+          </div>
+          <div class="draft-chips" id="draft-chips"><span class="hint">尚未添加逐笔记录，也可以直接在下方粘贴 JSON 批次。</span></div>
+          <div class="builder-actions">
+            <button class="btn btn-primary" id="build-submit">上报构建批次（<span id="draft-count">0</span> 笔）</button>
+            <button class="btn btn-ghost" id="build-clear">清空构建</button>
+          </div>
+        </div>
+
+        <details class="raw-batch" open>
+          <summary>JSON 批次（支持 <code>{"events":[...]}</code> 或裸数组）</summary>
+          <textarea id="report-json" class="code-input" rows="7" spellcheck="false"></textarea>
+          <div class="row-actions">
+            <button class="btn btn-secondary" id="report-example">填入示例批次</button>
+            <button class="btn btn-primary" id="report-submit">批量上报 JSON</button>
+          </div>
+        </details>
+
+        <div id="report-feedback" class="feedback" hidden></div>
+      </section>
+
+      <!-- 名单管理 -->
+      <section class="card" id="roster-card">
+        <div class="card-head">
+          <h2>② 维护路由明细名单</h2>
+          <span class="hint">每行一条路径，最多 20 条；提交即整份换表，超限 / 重复整份拒绝</span>
+        </div>
+
+        <textarea id="roster-input" class="code-input roster-input" rows="6" spellcheck="false"
+          placeholder="/api/orders&#10;/api/pay&#10;/api/users"></textarea>
+        <div class="roster-meta-row">
+          <span id="roster-count" class="hint">0 / 20 条</span>
+          <div class="row-actions">
+            <button class="btn btn-ghost" id="roster-fill-current">填入当前名单</button>
+            <button class="btn btn-ghost" id="roster-clear">清空名单</button>
+            <button class="btn btn-primary" id="roster-submit">提交名单（整份生效）</button>
+          </div>
+        </div>
+
+        <div id="roster-feedback" class="feedback" hidden></div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="roster-table">
+            <thead>
+              <tr><th>#</th><th>路径 route</th><th>序列 route_seq</th><th>请求</th><th>5xx</th><th>序列说明</th></tr>
+            </thead>
+            <tbody id="roster-tbody">
+              <tr><td colspan="6" class="empty">名单为空：所有上报路径都归入 <code>__other__</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="footnote">
+          规则：换名单时全站总计、<code>__other__</code> 以及仍在名单内路径的计数继续累加；
+          新加入路径从 0 开始；路径移出后再加入会分配<strong>新的 route_seq</strong>，与旧序列可区分。
+        </p>
+      </section>
+
+    </div>
+
+    <div class="col-side">
+
+      <!-- 真实抓取 -->
+      <section class="card" id="scrape-card">
+        <div class="card-head">
+          <h2>③ 真实 /metrics 抓取</h2>
+          <span class="scrape-state" id="scrape-state"><span class="dot dot-muted"></span><span id="scrape-state-text">idle</span></span>
+        </div>
+        <p class="hint">后端对本服务的 <code>/metrics</code> 发起真实 HTTP GET；同一份抓取里的名单与计数来自服务端同一快照时点。抓取期间仍可上报、换名单。</p>
+
+        <div class="scrape-controls">
+          <label class="interval-label">间隔(秒)
+            <input id="scrape-interval" type="number" min="0.2" max="300" step="0.5" value="2">
+          </label>
+          <button class="btn btn-primary" id="scrape-start">发起抓取</button>
+          <button class="btn btn-warn" id="scrape-pause">暂停</button>
+          <button class="btn btn-secondary" id="scrape-once">立即抓取一次</button>
+        </div>
+        <div id="scrape-feedback" class="feedback" hidden></div>
+
+        <div id="scrape-viewer">
+          <div class="scrape-meta" id="scrape-meta">尚未抓取。</div>
+          <div id="scrape-routes"></div>
+          <div class="row-actions">
+            <button class="btn btn-ghost btn-small" id="scrape-toggle-raw" hidden>查看原始指标文本</button>
+            <button class="btn btn-ghost btn-small" id="scrape-back-latest" hidden>返回最新快照</button>
+          </div>
+          <pre class="raw-metrics" id="scrape-raw" hidden></pre>
+        </div>
+
+        <div class="scrape-history">
+          <h3>抓取记录（最近 30 份）</h3>
+          <ul id="scrape-history-list" class="history-list"><li class="hint">暂无记录</li></ul>
+        </div>
+      </section>
+
+      <!-- 指标说明 -->
+      <section class="card">
+        <div class="card-head"><h2>Prometheus 指标与告警</h2></div>
+        <ul class="metric-list">
+          <li><code>gateway_site_requests_total</code><span>全站请求总数（无标签）</span></li>
+          <li><code>gateway_site_5xx_total</code><span>全站 5xx 总数（无标签）</span></li>
+          <li><code>gateway_route_requests_total{route,route_seq}</code><span>名单内路径 + <code>__other__</code></span></li>
+          <li><code>gateway_route_5xx_total{route,route_seq}</code><span>对应 5xx 计数</span></li>
+          <li><code>gateway_roster_size</code> / <code>gateway_roster_generation</code><span>名单条数 / 换表代次</span></li>
+        </ul>
+        <pre class="promql"># 全站请求速率
+sum(rate(gateway_site_requests_total[5m]))
+# 全站 5xx 速率与错误率告警
+sum(rate(gateway_site_5xx_total[5m]))
+sum(rate(gateway_site_5xx_total[5m]))
+  / sum(rate(gateway_site_requests_total[5m])) &gt; 0.05</pre>
+        <a class="btn btn-secondary btn-small" href="/metrics" target="_blank" rel="noopener">在新标签打开 /metrics</a>
+      </section>
+
+    </div>
+  </div>
+
+  <footer class="footer">
+    <span>启动：<code>docker compose up --build</code>（默认 http://localhost:8000）</span>
+    <span>自测：<code>python3 tests/selfcheck.py</code></span>
+  </footer>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
